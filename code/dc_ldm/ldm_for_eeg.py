@@ -27,18 +27,25 @@ def clip_loss(similarity: torch.Tensor) -> torch.Tensor:
     return (caption_loss + image_loss) / 2.0
 
 class cond_stage_model(nn.Module):
-    def __init__(self, metafile, num_voxels=440, cond_dim=1280, global_pool=True, clip_tune = True, cls_tune = False):
+    def __init__(self, metafile, num_voxels=440, cond_dim=1280, global_pool=True, clip_tune=True, cls_tune=False):
         super().__init__()
-        # prepare pretrained fmri mae 
         if metafile is not None:
             model = create_model_from_config(metafile['config'], num_voxels, global_pool)
-        
             model.load_checkpoint(metafile['model'])
         else:
             model = eeg_encoder(time_len=num_voxels, global_pool=global_pool)
         self.mae = model
+
         if clip_tune:
             self.mapping = mapping()
+            # Match CLIP embedding dimension (768 for ViT-L/14; adjust if your mapping uses another dim)
+            clip_dim = getattr(self.mapping, "out_dim", 768)
+            self.text_mapping = nn.Sequential(
+                nn.Linear(model.embed_dim, clip_dim),
+                nn.GELU(),
+                nn.Linear(clip_dim, clip_dim),
+            )
+
         if cls_tune:
             self.cls_net = classify_network()
 
@@ -52,19 +59,7 @@ class cond_stage_model(nn.Module):
         self.dim_mapper = nn.Linear(self.fmri_latent_dim, cond_dim, bias=True)
         self.global_pool = global_pool
 
-        # self.image_embedder = FrozenImageEmbedder()
-
-    # def forward(self, x):
-    #     # n, c, w = x.shape
-    #     latent_crossattn = self.mae(x)
-    #     if self.global_pool == False:
-    #         latent_crossattn = self.channel_mapper(latent_crossattn)
-    #     latent_crossattn = self.dim_mapper(latent_crossattn)
-    #     out = latent_crossattn
-    #     return out
-
     def forward(self, x):
-        # n, c, w = x.shape
         latent_crossattn = self.mae(x)
         latent_return = latent_crossattn
         if self.global_pool == False:
@@ -73,22 +68,66 @@ class cond_stage_model(nn.Module):
         out = latent_crossattn
         return out, latent_return
 
-    # def recon(self, x):
-    #     recon = self.decoder(x)
-    #     return recon
-
     def get_cls(self, x):
         return self.cls_net(x)
 
     def get_clip_loss(self, x, image_embeds):
-        # image_embeds = self.image_embedder(image_inputs)
         target_emb = self.mapping(x)
-        # similarity_matrix = nn.functional.cosine_similarity(target_emb.unsqueeze(1), image_embeds.unsqueeze(0), dim=2)
-        # loss = clip_loss(similarity_matrix)
         loss = 1 - torch.cosine_similarity(target_emb, image_embeds, dim=-1).mean()
         return loss
-    
 
+    def _sup_contrastive_loss(self, proj_emb, labels, temp=0.07):
+        if labels is None or proj_emb.shape[0] <= 1:
+            return torch.tensor(0.0, device=proj_emb.device, dtype=proj_emb.dtype)
+
+        z = F.normalize(proj_emb.float(), dim=-1)
+        logits = (z @ z.T) / temp
+        eye = torch.eye(z.shape[0], dtype=torch.bool, device=z.device)
+        logits = logits.masked_fill(eye, -1e4)
+
+        pos_mask = (labels.view(-1, 1) == labels.view(1, -1)) & (~eye)
+        valid = pos_mask.any(dim=1)
+        if not valid.any():
+            return torch.tensor(0.0, device=z.device, dtype=z.dtype)
+
+        logits = logits[valid]
+        pos_mask = pos_mask[valid]
+        log_prob = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+        loss = -(pos_mask.float() * log_prob).sum(dim=1) / pos_mask.float().sum(dim=1).clamp(min=1.0)
+        return loss.mean().to(proj_emb.dtype)
+
+    def get_dual_clip_loss(
+        self,
+        x,
+        image_embeds,
+        text_embeds=None,
+        class_labels=None,
+        w_img=1.0,
+        w_txt=0.5,
+        w_con=0.2,
+    ):
+        img_pred = self.mapping(x)
+        loss_img = (1.0 - F.cosine_similarity(img_pred, image_embeds, dim=-1)).mean()
+
+        loss_txt = torch.tensor(0.0, device=x.device, dtype=x.dtype)
+        txt_pred = None
+        if text_embeds is not None and w_txt > 0.0:
+            txt_pred = self.text_mapping(x)
+            loss_txt = (1.0 - F.cosine_similarity(txt_pred, text_embeds, dim=-1)).mean()
+
+        loss_con = torch.tensor(0.0, device=x.device, dtype=x.dtype)
+        if class_labels is not None and w_con > 0.0:
+            joint_emb = F.normalize(img_pred, dim=-1) + (
+                F.normalize(txt_pred, dim=-1) if txt_pred is not None else 0.0
+            )
+            loss_con = self._sup_contrastive_loss(joint_emb, class_labels)
+
+        total = w_img * loss_img + w_txt * loss_txt + w_con * loss_con
+        return total, {
+            "loss_img": loss_img.detach(),
+            "loss_txt": loss_txt.detach(),
+            "loss_con": loss_con.detach(),
+        }
 
 class eLDM:
 
